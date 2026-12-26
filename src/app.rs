@@ -20,7 +20,7 @@ pub struct HwMonitorApp {
     osd_config: OsdConfig,
     monitors: Vec<MonitorDesc>,
     minimize_to_tray: bool,
-    allow_close: bool,
+    was_minimized: bool,
     show_osd_settings: bool,
     snapshot: MetricsSnapshot,
     history: HistoryData,
@@ -55,7 +55,7 @@ impl HwMonitorApp {
             osd_config,
             monitors,
             minimize_to_tray: saved.minimize_to_tray,
-            allow_close: false,
+            was_minimized: false,
             show_osd_settings: true,
             snapshot: MetricsSnapshot::default(),
             history: HistoryData::new(saved.window_secs),
@@ -116,14 +116,20 @@ impl HwMonitorApp {
 
 impl eframe::App for HwMonitorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) && self.minimize_to_tray && !self.allow_close {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // Khi bấm thu nhỏ (Minimize), nếu bật chạy ẩn thì ẩn cửa sổ xuống khay hệ thống.
+        // Nút X (close_requested) luôn thoát hẳn ứng dụng.
+        let is_minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        if is_minimized && !self.was_minimized && self.minimize_to_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+        self.was_minimized = is_minimized;
 
         while let Some(act) = self.tray.poll_action() {
             match act {
                 TrayAction::ShowWindow => {
+                    self.was_minimized = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -134,7 +140,6 @@ impl eframe::App for HwMonitorApp {
                     self.save_config();
                 }
                 TrayAction::Exit => {
-                    self.allow_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -653,7 +658,7 @@ impl HwMonitorApp {
                         )
                         .changed();
                     if ui
-                        .checkbox(&mut self.minimize_to_tray, "Thu gọn xuống Tray khi đóng")
+                        .checkbox(&mut self.minimize_to_tray, "Chạy ẩn xuống Tray khi thu nhỏ")
                         .changed()
                     {
                         self.save_config();
@@ -828,7 +833,7 @@ impl HwMonitorApp {
                         fixed_min: 0.0,
                         fixed_max: Some(100.0),
                         decimals: 1,
-                        height: 122.0,
+                        height: 108.0,
                         empty_message: "Đang chờ dữ liệu CPU...",
                     },
                 );
@@ -848,7 +853,7 @@ impl HwMonitorApp {
                         fixed_min: 0.0,
                         fixed_max: Some(100.0),
                         decimals: 1,
-                        height: 122.0,
+                        height: 108.0,
                         empty_message: "Đang chờ cảm biến nhiệt độ CPU (PawnIO)...",
                     },
                 );
@@ -868,7 +873,7 @@ impl HwMonitorApp {
                         fixed_min: 0.0,
                         fixed_max: None,
                         decimals: 1,
-                        height: 122.0,
+                        height: 108.0,
                         empty_message: "Đang chờ cảm biến công suất CPU (PawnIO)...",
                     },
                 );
@@ -1095,7 +1100,7 @@ impl HwMonitorApp {
                         fixed_min: 0.0,
                         fixed_max: Some(100.0),
                         decimals: 0,
-                        height: 122.0,
+                        height: 108.0,
                         empty_message: "Chưa có dữ liệu GPU Usage",
                     },
                 );
@@ -1115,7 +1120,7 @@ impl HwMonitorApp {
                         fixed_min: 0.0,
                         fixed_max: Some(100.0),
                         decimals: 0,
-                        height: 122.0,
+                        height: 108.0,
                         empty_message: "Chưa có dữ liệu nhiệt độ GPU",
                     },
                 );
@@ -1135,7 +1140,7 @@ impl HwMonitorApp {
                         fixed_min: 0.0,
                         fixed_max: Some(110.0),
                         decimals: 0,
-                        height: 122.0,
+                        height: 108.0,
                         empty_message: "Chưa có dữ liệu GPU Hotspot",
                     },
                 );
@@ -1156,7 +1161,7 @@ impl HwMonitorApp {
                         fixed_min: 0.0,
                         fixed_max: power_max,
                         decimals: 1,
-                        height: 122.0,
+                        height: 108.0,
                         empty_message: "Chưa có dữ liệu công suất GPU",
                     },
                 );
@@ -1176,7 +1181,7 @@ impl HwMonitorApp {
                         fixed_min: 0.0,
                         fixed_max: None,
                         decimals: 0,
-                        height: 112.0,
+                        height: 102.0,
                         empty_message: "Đang chờ khung hình DXGI từ game...",
                     },
                 );

@@ -577,9 +577,8 @@ mod imp {
                 }
                 self.trace_handle = INVALID_PROCESSTRACE_HANDLE;
             }
-            if let Some(handle) = self.join_handle.take() {
-                let _ = handle.join();
-            }
+            // Không chờ ProcessTrace() flush để tránh làm chậm khi đóng ứng dụng.
+            let _ = self.join_handle.take();
         }
     }
 
