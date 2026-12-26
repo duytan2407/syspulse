@@ -53,6 +53,7 @@ pub struct GpuMetrics {
     pub backend: &'static str,
     pub usage_pct: Option<f32>,
     pub temperature_c: Option<f32>,
+    pub hotspot_c: Option<f32>,
     pub power_w: Option<f32>,
     pub power_limit_w: Option<f32>,
     pub vram_used_bytes: Option<u64>,
@@ -176,6 +177,7 @@ pub struct HistoryData {
     pub cpu_power: MetricSeries,
     pub gpu_usage: MetricSeries,
     pub gpu_temp: MetricSeries,
+    pub gpu_hotspot: MetricSeries,
     pub gpu_power: MetricSeries,
     pub fps: MetricSeries,
 }
@@ -190,6 +192,7 @@ impl HistoryData {
             cpu_power: MetricSeries::new(window_secs),
             gpu_usage: MetricSeries::new(window_secs),
             gpu_temp: MetricSeries::new(window_secs),
+            gpu_hotspot: MetricSeries::new(window_secs),
             gpu_power: MetricSeries::new(window_secs),
             fps: MetricSeries::new(window_secs),
         }
@@ -202,6 +205,7 @@ impl HistoryData {
         self.cpu_power.set_max_age(window_secs);
         self.gpu_usage.set_max_age(window_secs);
         self.gpu_temp.set_max_age(window_secs);
+        self.gpu_hotspot.set_max_age(window_secs);
         self.gpu_power.set_max_age(window_secs);
         self.fps.set_max_age(window_secs);
     }
@@ -213,6 +217,7 @@ impl HistoryData {
         self.cpu_power.clear();
         self.gpu_usage.clear();
         self.gpu_temp.clear();
+        self.gpu_hotspot.clear();
         self.gpu_power.clear();
         self.fps.clear();
     }
@@ -220,6 +225,7 @@ impl HistoryData {
     pub fn clear_gpu(&mut self) {
         self.gpu_usage.clear();
         self.gpu_temp.clear();
+        self.gpu_hotspot.clear();
         self.gpu_power.clear();
     }
 
@@ -241,10 +247,12 @@ impl HistoryData {
         if let Some(gpu) = snap.gpus.get(selected_gpu_idx) {
             self.gpu_usage.push(t, gpu.usage_pct);
             self.gpu_temp.push(t, gpu.temperature_c);
+            self.gpu_hotspot.push(t, gpu.hotspot_c);
             self.gpu_power.push(t, gpu.power_w);
         } else {
             self.gpu_usage.push(t, None);
             self.gpu_temp.push(t, None);
+            self.gpu_hotspot.push(t, None);
             self.gpu_power.push(t, None);
         }
     }

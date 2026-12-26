@@ -1026,6 +1026,7 @@ impl HwMonitorApp {
                 // 3 ô KPI: Usage / Temp / Power.
                 let usage = gpu_opt.as_ref().and_then(|g| g.usage_pct);
                 let temp = gpu_opt.as_ref().and_then(|g| g.temperature_c);
+                let hotspot = gpu_opt.as_ref().and_then(|g| g.hotspot_c);
                 let power = gpu_opt.as_ref().and_then(|g| g.power_w);
                 let power_limit = gpu_opt.as_ref().and_then(|g| g.power_limit_w);
 
@@ -1049,11 +1050,13 @@ impl HwMonitorApp {
                     let temp_val = temp
                         .map(|t| format!("{t:.0}°C"))
                         .unwrap_or_else(|| "N/A".to_owned());
-                    let temp_sub = gpu_opt
-                        .as_ref()
-                        .and_then(|g| g.fan_pct)
-                        .map(|f| format!("Quạt {f}%"))
-                        .unwrap_or_else(|| "—".to_owned());
+                    let fan_opt = gpu_opt.as_ref().and_then(|g| g.fan_pct);
+                    let temp_sub = match (hotspot, fan_opt) {
+                        (Some(hs), Some(f)) => format!("Hotspot {hs:.0}°C · Quạt {f}%"),
+                        (Some(hs), None) => format!("Hotspot {hs:.0}°C"),
+                        (None, Some(f)) => format!("Quạt {f}%"),
+                        (None, None) => "—".to_owned(),
+                    };
                     draw_kpi_tile(
                         &mut cols[1],
                         "Nhiệt độ",
@@ -1114,6 +1117,26 @@ impl HwMonitorApp {
                         decimals: 0,
                         height: 122.0,
                         empty_message: "Chưa có dữ liệu nhiệt độ GPU",
+                    },
+                );
+
+                ui.add_space(10.0);
+
+                // Biểu đồ GPU Hotspot.
+                draw_time_chart(
+                    ui,
+                    ChartConfig {
+                        title: "GPU Hotspot (°C)",
+                        unit: "°C",
+                        series: &self.history.gpu_hotspot,
+                        now_secs,
+                        window_secs: self.window_secs,
+                        color: temp_color(hotspot),
+                        fixed_min: 0.0,
+                        fixed_max: Some(110.0),
+                        decimals: 0,
+                        height: 122.0,
+                        empty_message: "Chưa có dữ liệu GPU Hotspot",
                     },
                 );
 

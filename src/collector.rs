@@ -91,6 +91,10 @@ fn run_collector_loop(
     // Khởi tạo NVML (tải động nvml.dll / libnvidia-ml.so.1 ở runtime).
     let nvml = Nvml::init().ok();
 
+    // Khởi tạo NVAPI (nvapi64.dll) để đọc GPU Hot Spot trên Windows.
+    #[cfg(target_os = "windows")]
+    let nvapi = NvApiThermal::init();
+
     // Khởi tạo bộ đọc PawnIO trực tiếp từ MSR/RAPL trên Windows (không cần LHM).
     let (mut pawnio_reader, pawnio_note) = match PawnIoReader::init() {
         Ok(reader) => (Some(reader), None),
@@ -169,6 +173,7 @@ fn run_collector_loop(
 
             // 4. Chỉ thăm dò LibreHardwareMonitor (cổng 8085) nếu vẫn thiếu cảm biến CPU.
             let mut lhm_connected = false;
+            let mut lhm_gpu_hotspot: Option<f32> = None;
             if cpu_temp.is_none() || cpu_power.is_none() {
                 let mut lhm_data = LhmReading::default();
                 if Instant::now() >= lhm_next_probe {
@@ -199,6 +204,7 @@ fn run_collector_loop(
                     cpu_power = lhm_data.cpu_power_w;
                     cpu_power_src = Some("LHM:8085");
                 }
+                lhm_gpu_hotspot = lhm_data.gpu_hotspot_c;
             }
 
             let cpus = sys.cpus();
@@ -236,7 +242,10 @@ fn run_collector_loop(
             };
 
             // Đọc GPU: ưu tiên NVML, fallback sang nvidia-smi.
-            let (gpus, gpu_note) = read_gpus(nvml.as_ref());
+            #[cfg(target_os = "windows")]
+            let (gpus, gpu_note) = read_gpus(nvml.as_ref(), nvapi.as_ref(), lhm_gpu_hotspot);
+            #[cfg(not(target_os = "windows"))]
+            let (gpus, gpu_note) = read_gpus(nvml.as_ref(), lhm_gpu_hotspot);
             let fps_sample = fps_monitor.sample();
 
             let cpu_sensor_note = if pawnio_active {
@@ -321,7 +330,27 @@ fn read_cpu_temp_from_sysinfo(components: &Components) -> (Option<f32>, Option<&
     }
 }
 
-fn read_gpus(nvml: Option<&Nvml>) -> (Vec<GpuMetrics>, Option<String>) {
+#[cfg(target_os = "windows")]
+fn read_gpus(
+    nvml: Option<&Nvml>,
+    nvapi: Option<&NvApiThermal>,
+    lhm_hotspot: Option<f32>,
+) -> (Vec<GpuMetrics>, Option<String>) {
+    read_gpus_inner(
+        nvml,
+        |idx| nvapi.and_then(|api| api.read_hotspot_c(idx as usize)).or(if idx == 0 { lhm_hotspot } else { None }),
+    )
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_gpus(nvml: Option<&Nvml>, lhm_hotspot: Option<f32>) -> (Vec<GpuMetrics>, Option<String>) {
+    read_gpus_inner(nvml, |idx| if idx == 0 { lhm_hotspot } else { None })
+}
+
+fn read_gpus_inner<F>(nvml: Option<&Nvml>, read_hotspot: F) -> (Vec<GpuMetrics>, Option<String>)
+where
+    F: Fn(u32) -> Option<f32>,
+{
     if let Some(nvml) = nvml {
         if let Ok(count) = nvml.device_count() {
             if count > 0 {
@@ -336,6 +365,7 @@ fn read_gpus(nvml: Option<&Nvml>) -> (Vec<GpuMetrics>, Option<String>) {
                             .temperature(TemperatureSensor::Gpu)
                             .ok()
                             .map(|t| t as f32);
+                        let hotspot_c = read_hotspot(idx);
                         let power_w = dev.power_usage().ok().map(|mw| mw as f32 / 1000.0);
                         let power_limit_w = dev
                             .power_management_limit()
@@ -353,6 +383,7 @@ fn read_gpus(nvml: Option<&Nvml>) -> (Vec<GpuMetrics>, Option<String>) {
                             backend: "NVML",
                             usage_pct,
                             temperature_c,
+                            hotspot_c,
                             power_w,
                             power_limit_w,
                             vram_used_bytes,
@@ -370,7 +401,7 @@ fn read_gpus(nvml: Option<&Nvml>) -> (Vec<GpuMetrics>, Option<String>) {
     }
 
     // Fallback: gọi nvidia-smi (ẩn cửa sổ console trên Windows).
-    match read_gpus_from_nvidia_smi() {
+    match read_gpus_from_nvidia_smi(&read_hotspot) {
         Ok(list) if !list.is_empty() => (list, None),
         Ok(_) => (
             Vec::new(),
@@ -380,7 +411,10 @@ fn read_gpus(nvml: Option<&Nvml>) -> (Vec<GpuMetrics>, Option<String>) {
     }
 }
 
-fn read_gpus_from_nvidia_smi() -> Result<Vec<GpuMetrics>, String> {
+fn read_gpus_from_nvidia_smi<F>(read_hotspot: &F) -> Result<Vec<GpuMetrics>, String>
+where
+    F: Fn(u32) -> Option<f32>,
+{
     let mut cmd = Command::new("nvidia-smi");
     cmd.args([
         "--query-gpu=index,name,utilization.gpu,temperature.gpu,power.draw,power.limit,memory.used,memory.total,clocks.gr,fan.speed",
@@ -428,6 +462,7 @@ fn read_gpus_from_nvidia_smi() -> Result<Vec<GpuMetrics>, String> {
             backend: "nvidia-smi",
             usage_pct,
             temperature_c,
+            hotspot_c: read_hotspot(index),
             power_w,
             power_limit_w,
             vram_used_bytes,
@@ -455,6 +490,7 @@ struct LhmReading {
     cpu_temp_priority: u8,
     cpu_power_w: Option<f32>,
     cpu_power_priority: u8,
+    gpu_hotspot_c: Option<f32>,
 }
 
 fn fetch_libre_hardware_monitor() -> Option<LhmReading> {
@@ -484,16 +520,22 @@ fn fetch_libre_hardware_monitor() -> Option<LhmReading> {
         ..Default::default()
     };
 
-    walk_lhm_node(&json, false, None, &mut out);
+    walk_lhm_node(&json, false, false, None, &mut out);
 
-    if out.cpu_temp_c.is_some() || out.cpu_power_w.is_some() {
+    if out.cpu_temp_c.is_some() || out.cpu_power_w.is_some() || out.gpu_hotspot_c.is_some() {
         Some(out)
     } else {
         None
     }
 }
 
-fn walk_lhm_node(node: &Value, in_cpu: bool, sensor_group: Option<&str>, out: &mut LhmReading) {
+fn walk_lhm_node(
+    node: &Value,
+    in_cpu: bool,
+    in_gpu: bool,
+    sensor_group: Option<&str>,
+    out: &mut LhmReading,
+) {
     let text = node.get("Text").and_then(Value::as_str).unwrap_or("");
     let text_lower = text.to_ascii_lowercase();
     let image_url = node
@@ -509,6 +551,13 @@ fn walk_lhm_node(node: &Value, in_cpu: bool, sensor_group: Option<&str>, out: &m
         || text_lower.contains("intel xeon")
         || text_lower.contains("amd athlon");
 
+    let next_in_gpu = !next_in_cpu
+        && (in_gpu
+            || image_url.contains("nvidia")
+            || image_url.contains("gpu")
+            || text_lower.contains("geforce")
+            || text_lower.contains("radeon"));
+
     let next_group = if text_lower == "temperatures" {
         Some("temp")
     } else if text_lower == "powers" {
@@ -516,6 +565,18 @@ fn walk_lhm_node(node: &Value, in_cpu: bool, sensor_group: Option<&str>, out: &m
     } else {
         sensor_group
     };
+
+    if next_in_gpu && next_group == Some("temp") {
+        if text_lower.contains("hot spot") || text_lower.contains("hotspot") {
+            if let Some(val_str) = node.get("Value").and_then(Value::as_str) {
+                if let Some(temp) = parse_lhm_number(val_str, &["°c", "c"]) {
+                    if temp > 0.0 && temp <= 140.0 && out.gpu_hotspot_c.is_none() {
+                        out.gpu_hotspot_c = Some(temp);
+                    }
+                }
+            }
+        }
+    }
 
     if next_in_cpu {
         if let Some(val_str) = node.get("Value").and_then(Value::as_str) {
@@ -571,7 +632,7 @@ fn walk_lhm_node(node: &Value, in_cpu: bool, sensor_group: Option<&str>, out: &m
 
     if let Some(children) = node.get("Children").and_then(Value::as_array) {
         for child in children {
-            walk_lhm_node(child, next_in_cpu, next_group, out);
+            walk_lhm_node(child, next_in_cpu, next_in_gpu, next_group, out);
         }
     }
 }
@@ -634,5 +695,73 @@ impl RaplReader {
         self.prev_energy_uj = Some(energy_uj);
         self.prev_time = Some(now);
         watts.filter(|w| w.is_finite() && *w >= 0.0 && *w <= 1000.0)
+    }
+}
+
+/// Đọc nhiệt độ GPU Hot Spot qua nvapi64.dll (NvAPI_GPU_ThermalGetSensors).
+#[cfg(target_os = "windows")]
+struct NvApiThermal {
+    _lib: libloading::Library,
+    handles: Vec<usize>,
+    thermal_get_sensors: unsafe extern "C" fn(usize, *mut i32) -> i32,
+}
+
+#[cfg(target_os = "windows")]
+impl NvApiThermal {
+    fn init() -> Option<Self> {
+        unsafe {
+            let lib = libloading::Library::new("nvapi64.dll").ok()?;
+            let query_iface: libloading::Symbol<unsafe extern "C" fn(u32) -> *const std::ffi::c_void> =
+                lib.get(b"nvapi_QueryInterface\0").ok()?;
+
+            let init_ptr = query_iface(0x0150_E828);
+            let enum_ptr = query_iface(0xE5AC_921F);
+            let therm_ptr = query_iface(0x65FE_3AAD);
+            if init_ptr.is_null() || enum_ptr.is_null() || therm_ptr.is_null() {
+                return None;
+            }
+
+            let nv_init: unsafe extern "C" fn() -> i32 = std::mem::transmute(init_ptr);
+            let nv_enum: unsafe extern "C" fn(*mut usize, *mut u32) -> i32 =
+                std::mem::transmute(enum_ptr);
+            let thermal_get_sensors: unsafe extern "C" fn(usize, *mut i32) -> i32 =
+                std::mem::transmute(therm_ptr);
+
+            if nv_init() != 0 {
+                return None;
+            }
+
+            let mut raw_handles = [0usize; 64];
+            let mut count: u32 = 0;
+            if nv_enum(raw_handles.as_mut_ptr(), &mut count) != 0 || count == 0 {
+                return None;
+            }
+
+            let handles = raw_handles[..(count as usize).min(64)].to_vec();
+            Some(Self {
+                _lib: lib,
+                handles,
+                thermal_get_sensors,
+            })
+        }
+    }
+
+    fn read_hotspot_c(&self, gpu_index: usize) -> Option<f32> {
+        let &handle = self.handles.get(gpu_index)?;
+        // NvAPI_GPU_ThermalGetSensors v2: 168 bytes (42 x i32), version = 0x200a8,
+        // mask = 0x3 (kênh 0: Core tại index 10, kênh 1: Hot Spot tại index 11, đơn vị 1/256 °C).
+        let mut buf = [0i32; 42];
+        buf[0] = 0x0002_00A8u32 as i32;
+        buf[1] = 0x3;
+        let status = unsafe { (self.thermal_get_sensors)(handle, buf.as_mut_ptr()) };
+        if status != 0 {
+            return None;
+        }
+        let raw_hotspot = buf[11];
+        if raw_hotspot <= 0 {
+            return None;
+        }
+        let temp_c = raw_hotspot as f32 / 256.0;
+        (temp_c.is_finite() && temp_c > 0.0 && temp_c <= 140.0).then_some(temp_c)
     }
 }

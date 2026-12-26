@@ -858,6 +858,13 @@ mod imp {
                             color: temp_rgb(gpu.temperature_c),
                         },
                         Segment {
+                            text: gpu
+                                .hotspot_c
+                                .map(|h| format!("  HS {h:.0}°C"))
+                                .unwrap_or_default(),
+                            color: temp_rgb(gpu.hotspot_c),
+                        },
+                        Segment {
                             text: "  ".to_owned(),
                             color: COL_MUTED,
                         },
@@ -1020,6 +1027,12 @@ mod imp {
                             .unwrap_or_else(|| "N/A ".to_owned()),
                         color: temp_rgb(gpu.temperature_c),
                     });
+                    if let Some(hs) = gpu.hotspot_c {
+                        segs.push(Segment {
+                            text: format!("HS {hs:.0}°C "),
+                            color: temp_rgb(Some(hs)),
+                        });
+                    }
                     segs.push(Segment {
                         text: gpu
                             .power_w
