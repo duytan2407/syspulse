@@ -1,0 +1,12 @@
+# Rust build artifacts
+/target/
+/hook/target/
+
+# Extracted runtime hook DLL (embedded in hw-monitor.exe)
+syspulse_hook.dll
+
+# Windows / IDE / Logs
+*.pdb
+*.log
+.DS_Store
+Thumbs.db
