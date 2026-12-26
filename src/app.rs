@@ -4,15 +4,23 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 
 use crate::charts::{draw_bar, draw_kpi_tile, draw_time_chart, power_color, temp_color, usage_color, ChartConfig, Palette};
 use crate::collector::CollectorHandle;
+use crate::config::AppConfig;
 use crate::metrics::{CollectorConfig, HistoryData, MetricsSnapshot};
-use crate::overlay::{format_osd_lines, OsdConfig, OsdHandle, OsdLayout, OsdPosition};
+use crate::overlay::{
+    format_osd_lines, list_monitors, MonitorDesc, OsdConfig, OsdHandle, OsdLayout, OsdPosition,
+};
 use crate::shared_osd::SharedOsdBridge;
+use crate::tray::{TrayAction, TrayHandle};
 
 pub struct HwMonitorApp {
     collector: CollectorHandle,
     osd: OsdHandle,
+    tray: TrayHandle,
     shared_osd: SharedOsdBridge,
     osd_config: OsdConfig,
+    monitors: Vec<MonitorDesc>,
+    minimize_to_tray: bool,
+    allow_close: bool,
     show_osd_settings: bool,
     snapshot: MetricsSnapshot,
     history: HistoryData,
@@ -27,28 +35,56 @@ impl HwMonitorApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_dark_theme(&cc.egui_ctx);
 
+        let saved = AppConfig::load();
         let initial_config = CollectorConfig {
-            interval: Duration::from_millis(1000),
+            interval: Duration::from_millis(saved.interval_ms),
             paused: false,
         };
         let collector = CollectorHandle::start(cc.egui_ctx.clone(), initial_config);
-        let osd_config = OsdConfig::default();
+        let osd_config = saved.osd;
         let osd = OsdHandle::start(cc.egui_ctx.clone(), osd_config.clone());
+        let tray = TrayHandle::start(cc.egui_ctx.clone());
         let shared_osd = SharedOsdBridge::new();
+        let monitors = list_monitors();
 
         Self {
             collector,
             osd,
+            tray,
             shared_osd,
             osd_config,
+            monitors,
+            minimize_to_tray: saved.minimize_to_tray,
+            allow_close: false,
             show_osd_settings: true,
             snapshot: MetricsSnapshot::default(),
-            history: HistoryData::new(60.0),
-            interval_ms: 1000,
-            window_secs: 60.0,
+            history: HistoryData::new(saved.window_secs),
+            interval_ms: saved.interval_ms,
+            window_secs: saved.window_secs,
             paused: false,
-            selected_gpu: 0,
+            selected_gpu: saved.selected_gpu,
             show_sensor_help: false,
+        }
+    }
+
+    fn save_config(&self) {
+        AppConfig {
+            interval_ms: self.interval_ms,
+            window_secs: self.window_secs,
+            selected_gpu: self.selected_gpu,
+            minimize_to_tray: self.minimize_to_tray,
+            osd: self.osd_config.clone(),
+        }
+        .save();
+    }
+
+    fn publish_shared_osd(&mut self) {
+        if self.osd_config.fullscreen_hook {
+            let lines = format_osd_lines(&self.osd_config, &self.snapshot, self.selected_gpu);
+            let graphs = self.osd.graph_series(&self.osd_config);
+            self.shared_osd
+                .publish_lines(&self.osd_config, &lines, &graphs);
+            self.shared_osd.maybe_inject_foreground(&self.osd_config);
         }
     }
 
@@ -71,22 +107,43 @@ impl HwMonitorApp {
             self.history.gpu_usage.prune(now);
             self.history.gpu_temp.prune(now);
             self.history.gpu_power.prune(now);
+            self.history.fps.prune(now);
             self.osd.update_snapshot(&self.snapshot, self.selected_gpu);
-            if self.osd_config.fullscreen_hook {
-                let lines = format_osd_lines(&self.osd_config, &self.snapshot, self.selected_gpu);
-                self.shared_osd.publish_lines(&self.osd_config, &lines);
-                self.shared_osd.maybe_inject_foreground(&self.osd_config);
-            }
+            self.publish_shared_osd();
         }
     }
 }
 
 impl eframe::App for HwMonitorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && self.minimize_to_tray && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        while let Some(act) = self.tray.poll_action() {
+            match act {
+                TrayAction::ShowWindow => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::ToggleOsd => {
+                    self.osd_config.enabled = !self.osd_config.enabled;
+                    self.osd.update_config(&self.osd_config);
+                    self.publish_shared_osd();
+                    self.save_config();
+                }
+                TrayAction::Exit => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
         if let Some(enabled) = self.osd.take_hotkey_toggle() {
             self.osd_config.enabled = enabled;
-            let lines = format_osd_lines(&self.osd_config, &self.snapshot, self.selected_gpu);
-            self.shared_osd.publish_lines(&self.osd_config, &lines);
+            self.publish_shared_osd();
+            self.save_config();
         }
         self.drain_snapshots();
 
@@ -152,6 +209,8 @@ impl eframe::App for HwMonitorApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_config();
+        self.tray.stop();
         self.osd.stop();
         self.collector.stop();
     }
@@ -193,9 +252,10 @@ impl HwMonitorApp {
                 } else {
                     Palette::ACCENT_ROSE
                 };
-                let fps_label = match self.snapshot.frametime_ms {
-                    Some(ms) => format!("FPS: {fps:.0} ({ms:.1} ms)"),
-                    None => format!("FPS: {fps:.0}"),
+                let fps_label = match (self.snapshot.fps_1pct_low, self.snapshot.frametime_ms) {
+                    (Some(low), Some(ms)) => format!("FPS: {fps:.0} · 1% {low:.0} ({ms:.1} ms)"),
+                    (None, Some(ms)) => format!("FPS: {fps:.0} ({ms:.1} ms)"),
+                    _ => format!("FPS: {fps:.0}"),
                 };
                 draw_badge(ui, &fps_label, fps_color);
             } else {
@@ -241,6 +301,8 @@ impl HwMonitorApp {
                 {
                     self.osd_config.enabled = !self.osd_config.enabled;
                     self.osd.update_config(&self.osd_config);
+                    self.publish_shared_osd();
+                    self.save_config();
                 }
 
                 // Chọn cửa sổ thời gian.
@@ -264,6 +326,7 @@ impl HwMonitorApp {
                     });
                 if changed_window {
                     self.history.set_window_secs(self.window_secs);
+                    self.save_config();
                 }
 
                 ui.label(
@@ -291,6 +354,7 @@ impl HwMonitorApp {
                 if changed_interval {
                     self.collector
                         .update_config(Duration::from_millis(self.interval_ms), self.paused);
+                    self.save_config();
                 }
 
                 ui.label(
@@ -504,6 +568,34 @@ impl HwMonitorApp {
                                 ui.end_row();
                             }
                         });
+
+                    if self.monitors.len() > 1 {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("Màn hình:")
+                                .size(11.5)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                        let cur_label = self
+                            .monitors
+                            .get(self.osd_config.monitor_index)
+                            .map(|m| m.label.as_str())
+                            .unwrap_or("Màn 1");
+                        egui::ComboBox::from_id_salt("osd_monitor")
+                            .width(150.0)
+                            .selected_text(cur_label)
+                            .show_ui(ui, |ui| {
+                                for m in &self.monitors {
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.osd_config.monitor_index,
+                                            m.index,
+                                            &m.label,
+                                        )
+                                        .changed();
+                                }
+                            });
+                    }
                 });
 
                 ui.add_space(6.0);
@@ -560,8 +652,14 @@ impl HwMonitorApp {
                             "Hook Exclusive Fullscreen (DX11/DX12)",
                         )
                         .changed();
+                    if ui
+                        .checkbox(&mut self.minimize_to_tray, "Thu gọn xuống Tray khi đóng")
+                        .changed()
+                    {
+                        self.save_config();
+                    }
                     ui.label(
-                        RichText::new("⚠ Tắt nếu chơi game online có Anti-Cheat (Vanguard, EAC, BattlEye...)")
+                        RichText::new("⚠ Tắt Hook nếu chơi game online có Anti-Cheat")
                             .size(11.0)
                             .color(Palette::ACCENT_AMBER),
                     );
@@ -577,8 +675,8 @@ impl HwMonitorApp {
 
         if changed {
             self.osd.update_config(&self.osd_config);
-            let lines = format_osd_lines(&self.osd_config, &self.snapshot, self.selected_gpu);
-            self.shared_osd.publish_lines(&self.osd_config, &lines);
+            self.publish_shared_osd();
+            self.save_config();
         }
     }
 
@@ -1037,6 +1135,26 @@ impl HwMonitorApp {
                         decimals: 1,
                         height: 122.0,
                         empty_message: "Chưa có dữ liệu công suất GPU",
+                    },
+                );
+
+                ui.add_space(10.0);
+
+                // Biểu đồ FPS (ETW).
+                draw_time_chart(
+                    ui,
+                    ChartConfig {
+                        title: "FPS (Foreground Game / DXGI)",
+                        unit: " FPS",
+                        series: &self.history.fps,
+                        now_secs,
+                        window_secs: self.window_secs,
+                        color: Palette::ACCENT_GREEN,
+                        fixed_min: 0.0,
+                        fixed_max: None,
+                        decimals: 0,
+                        height: 112.0,
+                        empty_message: "Đang chờ khung hình DXGI từ game...",
                     },
                 );
 

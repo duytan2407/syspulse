@@ -42,6 +42,7 @@ pub struct OsdConfig {
     pub opacity_pct: u8,
     pub offset_x: i32,
     pub offset_y: i32,
+    pub monitor_index: usize,
     pub show_fps: bool,
     pub show_cpu: bool,
     pub show_gpu: bool,
@@ -61,6 +62,7 @@ impl Default for OsdConfig {
             opacity_pct: 82,
             offset_x: 16,
             offset_y: 16,
+            monitor_index: 0,
             show_fps: true,
             show_cpu: true,
             show_gpu: true,
@@ -96,6 +98,7 @@ mod imp {
     type Hmenu = *mut c_void;
     type Hicon = *mut c_void;
     type Hcursor = *mut c_void;
+    type Hmonitor = *mut c_void;
     type Atom = u16;
     type Bool = i32;
     type Colorref = u32;
@@ -208,6 +211,14 @@ mod imp {
         rgb_reserved: [u8; 32],
     }
 
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
@@ -257,6 +268,13 @@ mod imp {
         fn KillTimer(hwnd: Hwnd, u_id_event: usize) -> Bool;
         fn GetWindow(hwnd: Hwnd, u_cmd: u32) -> Hwnd;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn EnumDisplayMonitors(
+            hdc: Hdc,
+            lprc_clip: *const Rect,
+            lpfn_enum: unsafe extern "system" fn(Hmonitor, Hdc, *mut Rect, Lparam) -> Bool,
+            dw_data: Lparam,
+        ) -> Bool;
+        fn GetMonitorInfoW(h_monitor: Hmonitor, lpmi: *mut MonitorInfo) -> Bool;
         fn InvalidateRect(hwnd: Hwnd, lp_rect: *const Rect, b_erase: Bool) -> Bool;
         fn BeginPaint(hwnd: Hwnd, lp_paint: *mut PaintStruct) -> Hdc;
         fn EndPaint(hwnd: Hwnd, lp_paint: *const PaintStruct) -> Bool;
@@ -354,6 +372,52 @@ mod imp {
         }
     }
 
+    unsafe extern "system" fn enum_mon_cb(
+        hmon: Hmonitor,
+        _hdc: Hdc,
+        _rc: *mut Rect,
+        data: Lparam,
+    ) -> Bool {
+        let list = &mut *(data as *mut Vec<(Rect, bool)>);
+        let mut mi = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            rc_work: Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            },
+            dw_flags: 0,
+        };
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            let is_primary = (mi.dw_flags & 1) != 0;
+            list.push((mi.rc_monitor, is_primary));
+        }
+        1
+    }
+
+    pub(super) fn list_monitors_imp() -> Vec<(i32, i32, i32, i32, bool)> {
+        let mut raw: Vec<(Rect, bool)> = Vec::new();
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                null_mut(),
+                null(),
+                enum_mon_cb,
+                &mut raw as *mut Vec<(Rect, bool)> as Lparam,
+            );
+        }
+        // Đặt màn hình chính lên đầu (index 0).
+        raw.sort_by_key(|(_, primary)| !*primary);
+        raw.into_iter()
+            .map(|(r, p)| (r.left, r.top, r.right, r.bottom, p))
+            .collect()
+    }
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -490,6 +554,32 @@ mod imp {
         /// Trả về Some(enabled) nếu người dùng vừa bấm phím tắt toàn cục Ctrl+Shift+O.
         pub fn take_hotkey_toggle(&self) -> Option<bool> {
             self.shared.lock().ok()?.hotkey_toggled.take()
+        }
+
+        pub fn graph_series(&self, cfg: &OsdConfig) -> Vec<(u32, f32, Vec<f32>)> {
+            if cfg.layout != super::OsdLayout::Graph {
+                return Vec::new();
+            }
+            let Ok(st) = self.shared.lock() else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            if cfg.show_fps {
+                let peak = st
+                    .fps_hist
+                    .iter()
+                    .copied()
+                    .fold(120.0f32, f32::max)
+                    .max(60.0);
+                out.push((COL_GREEN, peak, st.fps_hist.iter().copied().collect()));
+            }
+            if cfg.show_cpu {
+                out.push((COL_LABEL_CPU, 100.0, st.cpu_hist.iter().copied().collect()));
+            }
+            if cfg.show_gpu {
+                out.push((COL_LABEL_GPU, 100.0, st.gpu_hist.iter().copied().collect()));
+            }
+            out
         }
 
         pub fn stop(&mut self) {
@@ -663,9 +753,13 @@ mod imp {
                     .fps
                     .map(|f| format!("{f:5.0} "))
                     .unwrap_or_else(|| "   -- ".to_owned());
+                let low_text = snap
+                    .fps_1pct_low
+                    .map(|l| format!(" 1% {l:.0}"))
+                    .unwrap_or_default();
                 let ft_text = snap
                     .frametime_ms
-                    .map(|ms| format!("  {ms:5.1} ms"))
+                    .map(|ms| format!("  {ms:4.1}ms"))
                     .unwrap_or_default();
                 let mut segs = vec![
                     Segment {
@@ -677,6 +771,12 @@ mod imp {
                         color: fps_rgb(snap.fps),
                     },
                 ];
+                if !low_text.is_empty() {
+                    segs.push(Segment {
+                        text: low_text,
+                        color: fps_rgb(snap.fps_1pct_low),
+                    });
+                }
                 if !ft_text.is_empty() {
                     segs.push(Segment {
                         text: ft_text,
@@ -1090,20 +1190,33 @@ mod imp {
             let _ = SelectObject(mem_dc, old_font);
             let _ = DeleteDC(mem_dc);
 
-            let screen_w = GetSystemMetrics(SM_CXSCREEN).max(640);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN).max(480);
+            let mons = list_monitors_imp();
+            let (mon_l, mon_t, mon_r, mon_b) = mons
+                .get(cfg.monitor_index)
+                .or_else(|| mons.first())
+                .map(|&(l, t, r, b, _)| (l, t, r, b))
+                .unwrap_or_else(|| {
+                    (
+                        0,
+                        0,
+                        GetSystemMetrics(SM_CXSCREEN).max(640),
+                        GetSystemMetrics(SM_CYSCREEN).max(480),
+                    )
+                });
+            let screen_w = (mon_r - mon_l).max(640);
+            let screen_h = (mon_b - mon_t).max(480);
 
             let (x, y) = match cfg.position {
-                OsdPosition::TopLeft => (cfg.offset_x, cfg.offset_y),
-                OsdPosition::TopCenter => ((screen_w - win_w) / 2, cfg.offset_y),
-                OsdPosition::TopRight => (screen_w - win_w - cfg.offset_x, cfg.offset_y),
-                OsdPosition::MiddleLeft => (cfg.offset_x, (screen_h - win_h) / 2),
-                OsdPosition::MiddleRight => (screen_w - win_w - cfg.offset_x, (screen_h - win_h) / 2),
-                OsdPosition::BottomLeft => (cfg.offset_x, screen_h - win_h - cfg.offset_y),
-                OsdPosition::BottomCenter => ((screen_w - win_w) / 2, screen_h - win_h - cfg.offset_y),
+                OsdPosition::TopLeft => (mon_l + cfg.offset_x, mon_t + cfg.offset_y),
+                OsdPosition::TopCenter => (mon_l + (screen_w - win_w) / 2, mon_t + cfg.offset_y),
+                OsdPosition::TopRight => (mon_r - win_w - cfg.offset_x, mon_t + cfg.offset_y),
+                OsdPosition::MiddleLeft => (mon_l + cfg.offset_x, mon_t + (screen_h - win_h) / 2),
+                OsdPosition::MiddleRight => (mon_r - win_w - cfg.offset_x, mon_t + (screen_h - win_h) / 2),
+                OsdPosition::BottomLeft => (mon_l + cfg.offset_x, mon_b - win_h - cfg.offset_y),
+                OsdPosition::BottomCenter => (mon_l + (screen_w - win_w) / 2, mon_b - win_h - cfg.offset_y),
                 OsdPosition::BottomRight => (
-                    screen_w - win_w - cfg.offset_x,
-                    screen_h - win_h - cfg.offset_y,
+                    mon_r - win_w - cfg.offset_x,
+                    mon_b - win_h - cfg.offset_y,
                 ),
             };
 
@@ -1124,8 +1237,8 @@ mod imp {
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
-                x.max(0),
-                y.max(0),
+                x.max(mon_l),
+                y.max(mon_t),
                 win_w,
                 win_h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -1378,11 +1491,43 @@ mod imp {
         pub fn take_hotkey_toggle(&self) -> Option<bool> {
             None
         }
+        pub fn graph_series(&self, _cfg: &OsdConfig) -> Vec<(u32, f32, Vec<f32>)> {
+            Vec::new()
+        }
         pub fn stop(&mut self) {}
     }
 }
 
 pub use imp::OsdHandle;
+
+#[derive(Debug, Clone)]
+pub struct MonitorDesc {
+    pub index: usize,
+    pub label: String,
+}
+
+#[cfg(target_os = "windows")]
+pub fn list_monitors() -> Vec<MonitorDesc> {
+    imp::list_monitors_imp()
+        .into_iter()
+        .enumerate()
+        .map(|(i, (l, t, r, b, primary))| {
+            let tag = if primary { " · Chính" } else { "" };
+            MonitorDesc {
+                index: i,
+                label: format!("Màn {} ({}×{}{})", i + 1, r - l, b - t, tag),
+            }
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn list_monitors() -> Vec<MonitorDesc> {
+    vec![MonitorDesc {
+        index: 0,
+        label: "Màn 1".to_owned(),
+    }]
+}
 
 #[cfg(target_os = "windows")]
 pub fn format_osd_lines(

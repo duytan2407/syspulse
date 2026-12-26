@@ -3,11 +3,13 @@
 mod app;
 mod charts;
 mod collector;
+mod config;
 mod fps;
 mod metrics;
 mod overlay;
 mod pawnio;
 mod shared_osd;
+mod tray;
 
 use std::sync::Arc;
 

@@ -11,10 +11,21 @@ use std::thread;
 // ============================================================================
 
 pub const SHARED_MEM_MAGIC: u32 = 0x5350_4F53; // "SPOS"
-pub const SHARED_MEM_VERSION: u32 = 1;
+pub const SHARED_MEM_VERSION: u32 = 2;
 pub const MAX_OSD_LINES: usize = 8;
 pub const MAX_OSD_SEGS: usize = 8;
 pub const MAX_SEG_TEXT: usize = 48;
+pub const MAX_OSD_GRAPHS: usize = 3;
+pub const MAX_GRAPH_POINTS: usize = 48;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SharedGraph {
+    pub color_rgb: u32,
+    pub max_val: f32,
+    pub len: u32,
+    pub values: [f32; MAX_GRAPH_POINTS],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -45,6 +56,8 @@ pub struct SharedOsdData {
     pub offset_y: i32,
     pub line_count: u32,
     pub lines: [SharedOsdLine; MAX_OSD_LINES],
+    pub graph_count: u32,
+    pub graphs: [SharedGraph; MAX_OSD_GRAPHS],
 }
 
 // ============================================================================
@@ -530,10 +543,24 @@ fn render_osd_bitmap(data: &SharedOsdData) -> CpuBitmap {
             }
         }
 
+        let g_count = (data.graph_count as usize).min(MAX_OSD_GRAPHS);
+        if g_count > 0 {
+            max_w = max_w.max(210);
+        }
+        let plot_h = 26i32;
+        let plot_gap = 5i32;
+        let graphs_h = if g_count > 0 {
+            6 + g_count as i32 * plot_h + (g_count as i32 - 1) * plot_gap
+        } else {
+            0
+        };
+
         let total_w = (max_w + pad_x * 2).max(64) as u32;
-        let total_h =
-            (line_count as i32 * line_h + (line_count as i32 - 1) * line_gap + pad_y * 2).max(24)
-                as u32;
+        let total_h = (line_count as i32 * line_h
+            + (line_count as i32 - 1) * line_gap
+            + graphs_h
+            + pad_y * 2)
+            .max(24) as u32;
 
         // Tạo DIB 32-bit để vẽ chữ trắng trên nền đen rồi trộn alpha mượt.
         let mut bmi: BitmapInfo = std::mem::zeroed();
@@ -650,6 +677,71 @@ fn render_osd_bitmap(data: &SharedOsdData) -> CpuBitmap {
         SelectObject(hdc, old_font);
         DeleteObject(font);
         DeleteDC(hdc);
+
+        // Vẽ biểu đồ sparkline (nếu đang bật chế độ Biểu đồ).
+        if g_count > 0 {
+            let plot_x = 12i32;
+            let plot_w = (total_w as i32 - 24).max(80);
+            let mut gy = pad_y + line_count as i32 * (line_h + line_gap) + 4;
+            for gi in 0..g_count {
+                let g = &data.graphs[gi];
+                let r_fg = g.color_rgb & 0xFF;
+                let g_fg = (g.color_rgb >> 8) & 0xFF;
+                let b_fg = (g.color_rgb >> 16) & 0xFF;
+                let line_col = (255u32 << 24) | (r_fg << 16) | (g_fg << 8) | b_fg;
+                let plot_bg = (bg_alpha.max(200) << 24) | (9 << 16) | (13 << 8) | 20;
+                let border_col = (255u32 << 24) | (52 << 16) | (68 << 8) | 90;
+                let mid_col = (255u32 << 24) | (32 << 16) | (42 << 8) | 58;
+
+                for py in gy..(gy + plot_h) {
+                    if py < 0 || py >= total_h as i32 {
+                        continue;
+                    }
+                    for px in plot_x..(plot_x + plot_w) {
+                        if px < 0 || px >= total_w as i32 {
+                            continue;
+                        }
+                        let idx = (py as u32 * total_w + px as u32) as usize;
+                        if py == gy || py == gy + plot_h - 1 || px == plot_x || px == plot_x + plot_w - 1 {
+                            out[idx] = border_col;
+                        } else if py == gy + plot_h / 2 {
+                            out[idx] = mid_col;
+                        } else {
+                            out[idx] = plot_bg;
+                        }
+                    }
+                }
+
+                let n = (g.len as usize).min(MAX_GRAPH_POINTS);
+                if n >= 2 && g.max_val > 0.0 {
+                    let inner_w = (plot_w - 4).max(1) as f32;
+                    let inner_h = (plot_h - 4).max(1) as f32;
+                    let mut prev: Option<(i32, i32)> = None;
+                    for k in 0..n {
+                        let fx = k as f32 / (n - 1) as f32;
+                        let fy = (g.values[k] / g.max_val).clamp(0.0, 1.0);
+                        let px = plot_x + 2 + (fx * inner_w).round() as i32;
+                        let py = gy + plot_h - 2 - (fy * inner_h).round() as i32;
+                        if let Some((x0, y0)) = prev {
+                            let steps = (px - x0).abs().max((py - y0).abs()).max(1);
+                            for s in 0..=steps {
+                                let t = s as f32 / steps as f32;
+                                let lx = (x0 as f32 + (px - x0) as f32 * t).round() as i32;
+                                let ly = (y0 as f32 + (py - y0) as f32 * t).round() as i32;
+                                for dy in 0..=1 {
+                                    let yy = ly + dy;
+                                    if lx >= plot_x + 1 && lx < plot_x + plot_w - 1 && yy >= gy + 1 && yy < gy + plot_h - 1 {
+                                        out[(yy as u32 * total_w + lx as u32) as usize] = line_col;
+                                    }
+                                }
+                            }
+                        }
+                        prev = Some((px, py));
+                    }
+                }
+                gy += plot_h + plot_gap;
+            }
+        }
 
         CpuBitmap {
             width: total_w,

@@ -6,7 +6,57 @@
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FpsSample {
     pub fps: Option<f32>,
+    pub fps_1pct_low: Option<f32>,
     pub frametime_ms: Option<f32>,
+}
+
+pub(crate) fn compute_fps_from_qpc(timestamps: &[i64], qpc_freq: i64) -> FpsSample {
+    if timestamps.len() < 2 || qpc_freq <= 0 {
+        return FpsSample::default();
+    }
+    let first = timestamps[0];
+    let last = timestamps[timestamps.len() - 1];
+    let span_secs = (last - first) as f64 / qpc_freq as f64;
+    if span_secs <= 0.05 {
+        return FpsSample::default();
+    }
+
+    let fps = ((timestamps.len() - 1) as f64 / span_secs) as f32;
+    let frametime_ms = if fps > 0.1 { 1000.0 / fps } else { 0.0 };
+
+    let fps_1pct_low = if timestamps.len() >= 5 {
+        let mut deltas_ms: Vec<f64> = timestamps
+            .windows(2)
+            .filter_map(|w| {
+                let dt = (w[1] - w[0]) as f64 * 1000.0 / qpc_freq as f64;
+                if dt > 0.05 {
+                    Some(dt)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if deltas_ms.is_empty() {
+            None
+        } else {
+            deltas_ms.sort_by(|a, b| a.total_cmp(b));
+            let idx = (deltas_ms.len() - 1).saturating_sub(deltas_ms.len() / 100);
+            let slow_ms = deltas_ms[idx];
+            if slow_ms > 0.05 {
+                Some((1000.0 / slow_ms) as f32)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    FpsSample {
+        fps: Some(fps),
+        fps_1pct_low,
+        frametime_ms: Some(frametime_ms),
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -317,26 +367,14 @@ mod imp {
             let Some(pid) = target_pid else {
                 return FpsSample::default();
             };
-            let Some(q) = self.frames_by_pid.get(&pid) else {
+            let Some(q) = self.frames_by_pid.get_mut(&pid) else {
                 return FpsSample::default();
             };
             if q.len() < 2 {
                 return FpsSample::default();
             }
-
-            let first = *q.front().unwrap();
-            let last = *q.back().unwrap();
-            let span_secs = (last - first) as f64 / self.qpc_freq as f64;
-            if span_secs <= 0.05 {
-                return FpsSample::default();
-            }
-
-            let fps = ((q.len() - 1) as f64 / span_secs) as f32;
-            let frametime_ms = if fps > 0.1 { 1000.0 / fps } else { 0.0 };
-            FpsSample {
-                fps: Some(fps),
-                frametime_ms: Some(frametime_ms),
-            }
+            let slice = q.make_contiguous();
+            super::compute_fps_from_qpc(slice, self.qpc_freq)
         }
     }
 
@@ -570,3 +608,35 @@ mod imp {
 }
 
 pub use imp::FpsMonitor;
+
+#[cfg(test)]
+mod tests {
+    use super::compute_fps_from_qpc;
+
+    #[test]
+    fn test_compute_fps_steady_60fps() {
+        let freq = 10_000_000i64; // 10 MHz QPC
+        let step = freq / 60;
+        let ts: Vec<i64> = (0..61).map(|i| i * step).collect();
+        let sample = compute_fps_from_qpc(&ts, freq);
+        let fps = sample.fps.unwrap();
+        assert!((fps - 60.0).abs() < 0.5, "expected ~60 fps, got {fps}");
+        let low = sample.fps_1pct_low.unwrap();
+        assert!((low - 60.0).abs() < 0.5, "expected ~60 1% low, got {low}");
+    }
+
+    #[test]
+    fn test_compute_fps_with_spike() {
+        let freq = 10_000_000i64;
+        let step = freq / 100; // 10ms per frame
+        let mut ts = Vec::new();
+        let mut cur = 0i64;
+        for i in 0..50 {
+            ts.push(cur);
+            cur += if i == 25 { step * 4 } else { step }; // one 40ms spike (25 FPS)
+        }
+        let sample = compute_fps_from_qpc(&ts, freq);
+        assert!(sample.fps.unwrap() > 80.0);
+        assert!((sample.fps_1pct_low.unwrap() - 25.0).abs() < 1.0);
+    }
+}

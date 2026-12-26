@@ -2,10 +2,12 @@
 //! `syspulse_hook.dll` vào game đang chạy chế độ Exclusive Fullscreen (DX11/DX12).
 
 pub const SHARED_MEM_MAGIC: u32 = 0x5350_4F53; // "SPOS"
-pub const SHARED_MEM_VERSION: u32 = 1;
+pub const SHARED_MEM_VERSION: u32 = 2;
 pub const MAX_OSD_LINES: usize = 8;
 pub const MAX_OSD_SEGS: usize = 8;
 pub const MAX_SEG_TEXT: usize = 48;
+pub const MAX_OSD_GRAPHS: usize = 3;
+pub const MAX_GRAPH_POINTS: usize = 48;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -43,6 +45,26 @@ impl Default for SharedOsdLine {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct SharedGraph {
+    pub color_rgb: u32,
+    pub max_val: f32,
+    pub len: u32,
+    pub values: [f32; MAX_GRAPH_POINTS],
+}
+
+impl Default for SharedGraph {
+    fn default() -> Self {
+        Self {
+            color_rgb: 0,
+            max_val: 100.0,
+            len: 0,
+            values: [0.0; MAX_GRAPH_POINTS],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SharedOsdData {
     pub magic: u32,
     pub version: u32,
@@ -55,6 +77,8 @@ pub struct SharedOsdData {
     pub offset_y: i32,
     pub line_count: u32,
     pub lines: [SharedOsdLine; MAX_OSD_LINES],
+    pub graph_count: u32,
+    pub graphs: [SharedGraph; MAX_OSD_GRAPHS],
 }
 
 #[cfg(target_os = "windows")]
@@ -65,8 +89,9 @@ mod imp {
     use std::ptr::{null, null_mut};
 
     use super::{
-        SharedOsdData, SharedOsdLine, SharedSegment, MAX_OSD_LINES, MAX_OSD_SEGS, MAX_SEG_TEXT,
-        SHARED_MEM_MAGIC, SHARED_MEM_VERSION,
+        SharedGraph, SharedOsdData, SharedOsdLine, SharedSegment, MAX_GRAPH_POINTS,
+        MAX_OSD_GRAPHS, MAX_OSD_LINES, MAX_OSD_SEGS, MAX_SEG_TEXT, SHARED_MEM_MAGIC,
+        SHARED_MEM_VERSION,
     };
     use crate::overlay::{OsdConfig, OsdPosition};
 
@@ -289,7 +314,12 @@ mod imp {
             }
         }
 
-        pub fn publish_lines(&mut self, cfg: &OsdConfig, lines: &[Vec<(String, u32)>]) {
+        pub fn publish_lines(
+            &mut self,
+            cfg: &OsdConfig,
+            lines: &[Vec<(String, u32)>],
+            graphs: &[(u32, f32, Vec<f32>)],
+        ) {
             if self.view.is_null() {
                 return;
             }
@@ -331,6 +361,22 @@ mod imp {
                     }
                     dst.lines[i] = sh_line;
                 }
+
+                let g_count = graphs.len().min(MAX_OSD_GRAPHS);
+                dst.graph_count = g_count as u32;
+                for (i, (color, max_v, vals)) in graphs.iter().take(g_count).enumerate() {
+                    let mut sg = SharedGraph::default();
+                    sg.color_rgb = *color;
+                    sg.max_val = *max_v;
+                    let n = vals.len().min(MAX_GRAPH_POINTS);
+                    let start = vals.len().saturating_sub(n);
+                    sg.len = n as u32;
+                    for (k, &v) in vals[start..].iter().enumerate() {
+                        sg.values[k] = v;
+                    }
+                    dst.graphs[i] = sg;
+                }
+
                 std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
                 dst.seq = self.seq;
             }
@@ -543,7 +589,13 @@ mod imp {
         pub fn new() -> Self {
             Self { status_note: None }
         }
-        pub fn publish_lines(&mut self, _cfg: &OsdConfig, _lines: &[Vec<(String, u32)>]) {}
+        pub fn publish_lines(
+            &mut self,
+            _cfg: &OsdConfig,
+            _lines: &[Vec<(String, u32)>],
+            _graphs: &[(u32, f32, Vec<f32>)],
+        ) {
+        }
         pub fn maybe_inject_foreground(&mut self, _cfg: &OsdConfig) {}
     }
 }

@@ -72,6 +72,7 @@ pub struct MetricsSnapshot {
     pub cpu_sensor_note: Option<String>,
     pub gpu_note: Option<String>,
     pub fps: Option<f32>,
+    pub fps_1pct_low: Option<f32>,
     pub frametime_ms: Option<f32>,
 }
 
@@ -86,6 +87,7 @@ impl Default for MetricsSnapshot {
             cpu_sensor_note: None,
             gpu_note: None,
             fps: None,
+            fps_1pct_low: None,
             frametime_ms: None,
         }
     }
@@ -175,6 +177,7 @@ pub struct HistoryData {
     pub gpu_usage: MetricSeries,
     pub gpu_temp: MetricSeries,
     pub gpu_power: MetricSeries,
+    pub fps: MetricSeries,
 }
 
 impl HistoryData {
@@ -188,6 +191,7 @@ impl HistoryData {
             gpu_usage: MetricSeries::new(window_secs),
             gpu_temp: MetricSeries::new(window_secs),
             gpu_power: MetricSeries::new(window_secs),
+            fps: MetricSeries::new(window_secs),
         }
     }
 
@@ -199,6 +203,7 @@ impl HistoryData {
         self.gpu_usage.set_max_age(window_secs);
         self.gpu_temp.set_max_age(window_secs);
         self.gpu_power.set_max_age(window_secs);
+        self.fps.set_max_age(window_secs);
     }
 
     pub fn clear(&mut self) {
@@ -209,6 +214,7 @@ impl HistoryData {
         self.gpu_usage.clear();
         self.gpu_temp.clear();
         self.gpu_power.clear();
+        self.fps.clear();
     }
 
     pub fn clear_gpu(&mut self) {
@@ -230,6 +236,7 @@ impl HistoryData {
         self.cpu_usage.push(t, Some(snap.cpu.usage_pct));
         self.cpu_temp.push(t, snap.cpu.temperature_c);
         self.cpu_power.push(t, snap.cpu.power_w);
+        self.fps.push(t, snap.fps);
 
         if let Some(gpu) = snap.gpus.get(selected_gpu_idx) {
             self.gpu_usage.push(t, gpu.usage_pct);
@@ -256,5 +263,34 @@ impl Default for CollectorConfig {
             interval: Duration::from_millis(1000),
             paused: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HistoryData, MetricSeries, MetricsSnapshot};
+
+    #[test]
+    fn test_metric_series_stats_and_prune() {
+        let mut s = MetricSeries::new(10.0);
+        s.push(1.0, Some(10.0));
+        s.push(5.0, None);
+        s.push(6.0, Some(30.0));
+        s.push(12.0, Some(20.0)); // prunes t=1.0 (< 2.0)
+
+        let (min, avg, max) = s.stats().unwrap();
+        assert!((min - 20.0).abs() < 0.01);
+        assert!((avg - 25.0).abs() < 0.01);
+        assert!((max - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_history_records_fps() {
+        let mut h = HistoryData::new(30.0);
+        let mut snap = MetricsSnapshot::default();
+        snap.fps = Some(144.0);
+        h.record(&snap, 0);
+        let (_, avg, _) = h.fps.stats().unwrap();
+        assert!((avg - 144.0).abs() < 0.01);
     }
 }

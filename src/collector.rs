@@ -254,6 +254,7 @@ fn run_collector_loop(
                 cpu_sensor_note,
                 gpu_note,
                 fps: fps_sample.fps,
+                fps_1pct_low: fps_sample.fps_1pct_low,
                 frametime_ms: fps_sample.frametime_ms,
             };
 
