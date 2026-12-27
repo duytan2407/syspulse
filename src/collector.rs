@@ -14,7 +14,9 @@ use sysinfo::{Components, CpuRefreshKind, MemoryRefreshKind, RefreshKind, System
 
 use crate::fps::FpsMonitor;
 use crate::metrics::{CollectorConfig, CoreMetric, CpuMetrics, GpuMetrics, MetricsSnapshot};
+use crate::overlay::OsdHandle;
 use crate::pawnio::PawnIoReader;
+use crate::shared_osd::SharedOsdBridge;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -31,7 +33,12 @@ pub struct CollectorHandle {
 }
 
 impl CollectorHandle {
-    pub fn start(ctx: egui::Context, initial_config: CollectorConfig) -> Self {
+    pub fn start(
+        ctx: egui::Context,
+        initial_config: CollectorConfig,
+        osd: Arc<OsdHandle>,
+        shared_osd: Arc<Mutex<SharedOsdBridge>>,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let config = Arc::new(Mutex::new(initial_config));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -42,7 +49,7 @@ impl CollectorHandle {
         let join_handle = thread::Builder::new()
             .name("hw-monitor-collector".to_owned())
             .spawn(move || {
-                run_collector_loop(ctx, tx, config_clone, stop_clone);
+                run_collector_loop(ctx, tx, config_clone, stop_clone, osd, shared_osd);
             })
             .expect("Không thể khởi tạo luồng thu thập cảm biến");
 
@@ -80,6 +87,8 @@ fn run_collector_loop(
     tx: mpsc::Sender<MetricsSnapshot>,
     config: Arc<Mutex<CollectorConfig>>,
     stop_flag: Arc<AtomicBool>,
+    osd: Arc<OsdHandle>,
+    shared_osd: Arc<Mutex<SharedOsdBridge>>,
 ) {
     let mut sys = System::new_with_specifics(
         RefreshKind::nothing()
@@ -266,6 +275,21 @@ fn run_collector_loop(
                 fps_1pct_low: fps_sample.fps_1pct_low,
                 frametime_ms: fps_sample.frametime_ms,
             };
+
+            // Cập nhật OSD & SharedOSD ngay tại luồng collector để vẫn realtime khi cửa sổ chính đang ẩn.
+            let mut gpu_idx = osd.selected_gpu();
+            if gpu_idx >= snapshot.gpus.len() {
+                gpu_idx = 0;
+            }
+            osd.update_snapshot(&snapshot, gpu_idx);
+
+            let osd_cfg = osd.config_snapshot();
+            if osd_cfg.fullscreen_hook {
+                let graphs = osd.graph_series(&osd_cfg);
+                if let Ok(mut bridge) = shared_osd.lock() {
+                    bridge.publish_snapshot(&osd_cfg, &snapshot, gpu_idx, &graphs);
+                }
+            }
 
             if tx.send(snapshot).is_err() {
                 break;

@@ -1,3 +1,4 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
@@ -7,16 +8,16 @@ use crate::collector::CollectorHandle;
 use crate::config::AppConfig;
 use crate::metrics::{CollectorConfig, HistoryData, MetricsSnapshot};
 use crate::overlay::{
-    format_osd_lines, list_monitors, MonitorDesc, OsdConfig, OsdHandle, OsdLayout, OsdPosition,
+    list_monitors, MonitorDesc, OsdConfig, OsdHandle, OsdLayout, OsdPosition,
 };
 use crate::shared_osd::SharedOsdBridge;
 use crate::tray::{TrayAction, TrayHandle};
 
 pub struct HwMonitorApp {
     collector: CollectorHandle,
-    osd: OsdHandle,
+    osd: Arc<OsdHandle>,
     tray: TrayHandle,
-    shared_osd: SharedOsdBridge,
+    shared_osd: Arc<Mutex<SharedOsdBridge>>,
     osd_config: OsdConfig,
     monitors: Vec<MonitorDesc>,
     minimize_to_tray: bool,
@@ -40,11 +41,16 @@ impl HwMonitorApp {
             interval: Duration::from_millis(saved.interval_ms),
             paused: false,
         };
-        let collector = CollectorHandle::start(cc.egui_ctx.clone(), initial_config);
         let osd_config = saved.osd;
-        let osd = OsdHandle::start(cc.egui_ctx.clone(), osd_config.clone());
+        let osd = Arc::new(OsdHandle::start(cc.egui_ctx.clone(), osd_config.clone()));
         let tray = TrayHandle::start(cc.egui_ctx.clone());
-        let shared_osd = SharedOsdBridge::new();
+        let shared_osd = Arc::new(Mutex::new(SharedOsdBridge::new()));
+        let collector = CollectorHandle::start(
+            cc.egui_ctx.clone(),
+            initial_config,
+            Arc::clone(&osd),
+            Arc::clone(&shared_osd),
+        );
         let monitors = list_monitors();
 
         Self {
@@ -78,13 +84,12 @@ impl HwMonitorApp {
         .save();
     }
 
-    fn publish_shared_osd(&mut self) {
+    fn publish_shared_osd(&self) {
         if self.osd_config.fullscreen_hook {
-            let lines = format_osd_lines(&self.osd_config, &self.snapshot, self.selected_gpu);
             let graphs = self.osd.graph_series(&self.osd_config);
-            self.shared_osd
-                .publish_lines(&self.osd_config, &lines, &graphs);
-            self.shared_osd.maybe_inject_foreground(&self.osd_config);
+            if let Ok(mut bridge) = self.shared_osd.lock() {
+                bridge.publish_snapshot(&self.osd_config, &self.snapshot, self.selected_gpu, &graphs);
+            }
         }
     }
 
@@ -108,8 +113,6 @@ impl HwMonitorApp {
             self.history.gpu_temp.prune(now);
             self.history.gpu_power.prune(now);
             self.history.fps.prune(now);
-            self.osd.update_snapshot(&self.snapshot, self.selected_gpu);
-            self.publish_shared_osd();
         }
     }
 }
@@ -215,9 +218,9 @@ impl eframe::App for HwMonitorApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_config();
+        self.collector.stop();
         self.tray.stop();
         self.osd.stop();
-        self.collector.stop();
     }
 }
 
@@ -668,7 +671,12 @@ impl HwMonitorApp {
                             .size(11.0)
                             .color(Palette::ACCENT_AMBER),
                     );
-                    if let Some(note) = &self.shared_osd.status_note {
+                    let status_note = self
+                        .shared_osd
+                        .lock()
+                        .ok()
+                        .and_then(|b| b.status_note.clone());
+                    if let Some(note) = status_note {
                         ui.label(
                             RichText::new(note)
                                 .size(11.0)
@@ -982,7 +990,8 @@ impl HwMonitorApp {
                             });
                         if changed {
                             self.history.clear_gpu();
-                            self.osd.update_snapshot(&self.snapshot, self.selected_gpu);
+                            self.osd.set_selected_gpu(self.selected_gpu);
+                            self.publish_shared_osd();
                         }
                     } else if let Some(gpu) = &gpu_opt {
                         ui.label(

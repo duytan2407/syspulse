@@ -488,7 +488,7 @@ mod imp {
     pub struct OsdHandle {
         shared: Arc<Mutex<SharedState>>,
         hwnd_raw: Arc<AtomicIsize>,
-        join_handle: Option<JoinHandle<()>>,
+        join_handle: Mutex<Option<JoinHandle<()>>>,
     }
 
     impl OsdHandle {
@@ -517,7 +517,7 @@ mod imp {
             Self {
                 shared,
                 hwnd_raw,
-                join_handle,
+                join_handle: Mutex::new(join_handle),
             }
         }
 
@@ -547,6 +547,27 @@ mod imp {
         pub fn update_config(&self, config: &OsdConfig) {
             if let Ok(mut st) = self.shared.lock() {
                 st.config = config.clone();
+            }
+            self.notify_update();
+        }
+
+        pub fn config_snapshot(&self) -> OsdConfig {
+            self.shared
+                .lock()
+                .map(|st| st.config.clone())
+                .unwrap_or_default()
+        }
+
+        pub fn selected_gpu(&self) -> usize {
+            self.shared
+                .lock()
+                .map(|st| st.selected_gpu)
+                .unwrap_or(0)
+        }
+
+        pub fn set_selected_gpu(&self, selected_gpu: usize) {
+            if let Ok(mut st) = self.shared.lock() {
+                st.selected_gpu = selected_gpu;
             }
             self.notify_update();
         }
@@ -582,15 +603,17 @@ mod imp {
             out
         }
 
-        pub fn stop(&mut self) {
+        pub fn stop(&self) {
             let raw = self.hwnd_raw.load(Ordering::Acquire);
             if raw != 0 {
                 unsafe {
                     let _ = PostMessageW(raw as Hwnd, WM_APP_QUIT, 0, 0);
                 }
             }
-            if let Some(handle) = self.join_handle.take() {
-                let _ = handle.join();
+            if let Ok(mut slot) = self.join_handle.lock() {
+                if let Some(handle) = slot.take() {
+                    let _ = handle.join();
+                }
             }
         }
 
@@ -1501,13 +1524,20 @@ mod imp {
         }
         pub fn update_snapshot(&self, _snap: &MetricsSnapshot, _selected_gpu: usize) {}
         pub fn update_config(&self, _config: &OsdConfig) {}
+        pub fn config_snapshot(&self) -> OsdConfig {
+            OsdConfig::default()
+        }
+        pub fn selected_gpu(&self) -> usize {
+            0
+        }
+        pub fn set_selected_gpu(&self, _selected_gpu: usize) {}
         pub fn take_hotkey_toggle(&self) -> Option<bool> {
             None
         }
         pub fn graph_series(&self, _cfg: &OsdConfig) -> Vec<(u32, f32, Vec<f32>)> {
             Vec::new()
         }
-        pub fn stop(&mut self) {}
+        pub fn stop(&self) {}
     }
 }
 

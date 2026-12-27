@@ -382,6 +382,20 @@ mod imp {
             }
         }
 
+        pub fn publish_snapshot(
+            &mut self,
+            cfg: &OsdConfig,
+            snap: &crate::metrics::MetricsSnapshot,
+            selected_gpu: usize,
+            graphs: &[(u32, f32, Vec<f32>)],
+        ) {
+            if cfg.fullscreen_hook {
+                let lines = crate::overlay::format_osd_lines(cfg, snap, selected_gpu);
+                self.publish_lines(cfg, &lines, graphs);
+                self.maybe_inject_foreground(cfg);
+            }
+        }
+
         pub fn maybe_inject_foreground(&mut self, cfg: &OsdConfig) {
             if !cfg.enabled || !cfg.fullscreen_hook {
                 return;
@@ -597,6 +611,14 @@ mod imp {
         ) {
         }
         pub fn maybe_inject_foreground(&mut self, _cfg: &OsdConfig) {}
+        pub fn publish_snapshot(
+            &mut self,
+            _cfg: &OsdConfig,
+            _snap: &crate::metrics::MetricsSnapshot,
+            _selected_gpu: usize,
+            _graphs: &[(u32, f32, Vec<f32>)],
+        ) {
+        }
     }
 }
 
